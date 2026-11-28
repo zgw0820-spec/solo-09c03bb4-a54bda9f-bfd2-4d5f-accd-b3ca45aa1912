@@ -65,4 +65,40 @@ echo "旧任期追加 HTTP $c（期望409）"; [ "$c" = "409" ]
 say "11. 历史交接位置不可变（两次 handoff 的 cutoff 分别是 2 和 3）"
 curl -sS "$B/handoffs" | python3 -m json.tool
 
-say "演练完成。可用 docker compose restart 后再查 /handoff/latest 验证重启恢复。"
+say "12. 发布号撤回：撤回先于追加到达，迟到同号追加 -> 期望 410，且不占 LSN"
+curl $J -XPOST "$B/log/withdraw" -d '{"pub_id":1001}' | python3 -m json.tool
+lsn_before=$(curl -sS "$B/state" | python3 -c 'import sys,json;print(json.load(sys.stdin)["durable_lsn"])')
+c=$(code $J -XPOST "$B/log" -d '{"term":2,"payload":{"cfg":"late"},"pub_id":1001}')
+echo "迟到追加 HTTP $c（期望410）"; cat /tmp/demo-body.json; echo; [ "$c" = "410" ]
+lsn_after=$(curl -sS "$B/state" | python3 -c 'import sys,json;print(json.load(sys.stdin)["durable_lsn"])')
+echo "撤回不占 LSN：$lsn_before -> $lsn_after"; [ "$lsn_before" = "$lsn_after" ]
+
+say "13. 撤回停在落盘前的挂起追加（pre_fsync）"
+curl $J -XPOST "$B/log" \
+  -H 'X-Fault-Pause: pre_fsync' -H 'X-Fault-Id: demo-withdraw' \
+  -d '{"term":2,"payload":{"cfg":"wrong-version"},"pub_id":1002}' > /tmp/demo-wd.json &
+WD_PID=$!
+sleep 1
+curl $J -XPOST "$B/log/withdraw" -d '{"pub_id":1002}' | python3 -m json.tool
+wait "$WD_PID" || true
+echo "被撤回的挂起追加回执："; cat /tmp/demo-wd.json; echo
+echo "重发同号追加仍拒绝："
+c=$(code $J -XPOST "$B/log" -d '{"term":2,"payload":{"cfg":"retry"},"pub_id":1002}')
+echo "HTTP $c（期望410）"; [ "$c" = "410" ]
+
+say "14. 已落盘的撤回：告知 already_durable 并回原 LSN，记录保留"
+curl $J -XPOST "$B/log" -d '{"term":2,"payload":{"cfg":"v1"},"pub_id":1003}' > /dev/null
+curl $J -XPOST "$B/log/withdraw" -d '{"pub_id":1003}' | python3 -m json.tool
+
+say "15. 有效任期内同号重发：相同内容幂等返回原 LSN（200），不同内容冲突（409）"
+c=$(code $J -XPOST "$B/log" -d '{"term":2,"payload":{"cfg":"v1"},"pub_id":1003}')
+echo "相同内容重发 HTTP $c（期望200）"; cat /tmp/demo-body.json | python3 -m json.tool; [ "$c" = "200" ]
+c=$(code $J -XPOST "$B/log" -d '{"term":2,"payload":{"cfg":"v2-tampered"},"pub_id":1003}')
+echo "不同内容重发 HTTP $c（期望409）"; [ "$c" = "409" ]
+
+say "16. 发布号状态查询"
+curl -sS "$B/log/pub/1001"; echo
+curl -sS "$B/log/pub/1003"; echo
+
+say "演练完成。可用 docker compose restart 后再查 /handoff/latest 验证重启恢复；"
+say "重启后 pub_id=1001 的追加仍会 410，pub_id=1003 同内容重试仍返回原 LSN。"

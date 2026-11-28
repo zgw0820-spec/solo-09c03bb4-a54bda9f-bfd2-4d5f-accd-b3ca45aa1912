@@ -43,6 +43,8 @@ class _PausedRequest:
     stage: str
     event: threading.Event
     released: bool = False
+    pub_id: int | None = None
+    cancelled: bool = False  # 被撤回 API 取消：放行后由主流程拒绝，不落盘
 
 
 class FaultGate:
@@ -79,15 +81,33 @@ class FaultGate:
             self.release(stage)
 
     # ------------------------------------------------------------- 单次请求
-    def register_request(self, stage: str, req_id: str | None) -> _PausedRequest:
+    def register_request(
+        self, stage: str, req_id: str | None, pub_id: int | None = None
+    ) -> _PausedRequest:
         with self._lock:
             if req_id is None:
                 req_id = f"req-{next(self._id_seq)}"
             if req_id in self._paused:
                 raise ValueError(f"fault id already exists: {req_id}")
-            req = _PausedRequest(req_id=req_id, stage=stage, event=threading.Event())
+            req = _PausedRequest(
+                req_id=req_id, stage=stage, event=threading.Event(), pub_id=pub_id
+            )
             self._paused[req_id] = req
             return req
+
+    def cancel_requests_by_pub_id(self, pub_id: int, stage: str) -> list[str]:
+        """撤回指定发布号在某阶段挂起的单请求，放行其等待线程。返回被取消的请求 ID。"""
+        with self._lock:
+            ids = [
+                r.req_id
+                for r in self._paused.values()
+                if r.pub_id == pub_id and r.stage == stage
+            ]
+            for rid in ids:
+                req = self._paused[rid]
+                req.cancelled = True
+                req.event.set()
+            return ids
 
     def release_request(self, req_id: str) -> _PausedRequest:
         with self._lock:
@@ -131,7 +151,13 @@ class FaultGate:
                     for stage, g in self._gates.items()
                 },
                 "paused_requests": [
-                    {"id": r.req_id, "stage": r.stage, "released": r.released}
+                    {
+                        "id": r.req_id,
+                        "stage": r.stage,
+                        "released": r.released,
+                        "pub_id": r.pub_id,
+                        "cancelled": r.cancelled,
+                    }
                     for r in self._paused.values()
                 ],
             }

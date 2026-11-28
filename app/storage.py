@@ -31,6 +31,7 @@ class LogEntry:
     term: int           # 该记录由哪个任期的主机追加
     payload: dict       # 业务内容
     lsn: int            # 日志序列号；本演练中 lsn == index，即重放截止位置
+    pub_id: Optional[int] = None  # 客户端发布号；不带发布号的旧请求为 None
 
 
 @dataclass
@@ -47,6 +48,8 @@ class Handoff:
 class PersistedState:
     current_term: int = 0
     handoffs: list[Handoff] = field(default_factory=list)
+    # 已撤回、且对应追加从未落盘的发布号；重启后继续拒绝同号追加
+    withdrawn_pub_ids: list[int] = field(default_factory=list)
 
 
 class WalStore:
@@ -64,6 +67,8 @@ class WalStore:
         self._entries: list[LogEntry] = []
         self._state = PersistedState()
         self._wal_file: Optional[io.BufferedRandom] = None
+        # pub_id -> LSN 的内存索引，启动时从 WAL 重建；只收录已落盘的发布号
+        self._pub_index: dict[int, int] = {}
 
         self._recover_wal()
         self._load_state()
@@ -106,7 +111,11 @@ class WalStore:
                 payload = json.loads(raw[offset + HEADER_LEN:frame_end].decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 break
-            entries.append(LogEntry(**payload))
+            # 旧版本写出的帧没有 pub_id 字段，dataclass 默认补 None，向后兼容
+            entry = LogEntry(**payload)
+            entries.append(entry)
+            if entry.pub_id is not None:
+                self._pub_index[entry.pub_id] = entry.lsn
             offset = frame_end
             good_end = frame_end
 
@@ -133,13 +142,17 @@ class WalStore:
         with self._lock:
             return len(self._entries)
 
-    def append_frame(self, term: int, payload: dict) -> LogEntry:
+    def append_frame(
+        self, term: int, payload: dict, pub_id: Optional[int] = None
+    ) -> LogEntry:
         """追加一帧并 fsync。调用方必须持有 lock（保证 index 分配与落盘串行）。"""
+        next_lsn = len(self._entries) + 1
         entry = LogEntry(
-            index=len(self._entries) + 1,
+            index=next_lsn,
             term=term,
             payload=payload,
-            lsn=len(self._entries) + 1,
+            lsn=next_lsn,
+            pub_id=pub_id,
         )
         body = json.dumps(asdict(entry), ensure_ascii=False).encode("utf-8")
         frame = MAGIC + len(body).to_bytes(4, "big") + body
@@ -148,7 +161,41 @@ class WalStore:
         self._wal_file.flush()
         os.fsync(self._wal_file.fileno())
         self._entries.append(entry)
+        if pub_id is not None:
+            self._pub_index[pub_id] = entry.lsn
         return entry
+
+    # ------------------------------------------------------------- 发布号索引
+    def durable_pub(self, pub_id: int) -> Optional[LogEntry]:
+        """按发布号查已落盘记录；未带发布号或未落盘返回 None。"""
+        with self._lock:
+            lsn = self._pub_index.get(pub_id)
+            if lsn is None:
+                return None
+            return self._entries[lsn - 1]
+
+    def is_pub_withdrawn(self, pub_id: int) -> bool:
+        with self._lock:
+            return pub_id in self._state.withdrawn_pub_ids
+
+    def withdraw_pub(self, pub_id: int) -> tuple[str, Optional[LogEntry]]:
+        """撤回一个发布号。调用方必须先做任期无关的入口处理，本方法内部拿锁。
+
+        返回 (状态, 已落盘记录或 None)：
+          * "durable"   ：发布号对应的追加已经落盘（可能回执还没发），
+                           记录保留，调用方应回原 LSN；
+          * "withdrawn" ：本次新撤回，撤回号固化到 state.json，不占 LSN；
+          * "repeated"  ：该号之前已撤回且从未落盘，幂等返回。
+        """
+        with self._lock:
+            existing = self._pub_index.get(pub_id)
+            if existing is not None:
+                return "durable", self._entries[existing - 1]
+            if pub_id in self._state.withdrawn_pub_ids:
+                return "repeated", None
+            self._state.withdrawn_pub_ids.append(pub_id)
+            self._persist_state_locked()
+            return "withdrawn", None
 
     def read_entries(self, start_lsn: int = 1, end_lsn: Optional[int] = None) -> list[LogEntry]:
         """按 LSN 区间读回已落盘日志，区间为闭区间，下标从 1 开始。"""
@@ -174,12 +221,15 @@ class WalStore:
         self._state = PersistedState(
             current_term=data.get("current_term", 0),
             handoffs=[Handoff(**h) for h in data.get("handoffs", [])],
+            # 旧版本 state.json 没有该字段，默认空列表，老数据卷平滑升级
+            withdrawn_pub_ids=list(data.get("withdrawn_pub_ids", [])),
         )
 
     def _persist_state_locked(self) -> None:
         data = {
             "current_term": self._state.current_term,
             "handoffs": [asdict(h) for h in self._state.handoffs],
+            "withdrawn_pub_ids": list(self._state.withdrawn_pub_ids),
         }
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         with open(self.tmp_state_path, "wb") as f:
@@ -232,4 +282,6 @@ class WalStore:
                 if self._state.handoffs
                 else None,
                 "handoff_count": len(self._state.handoffs),
+                "withdrawn_pub_count": len(self._state.withdrawn_pub_ids),
+                "durable_pub_count": len(self._pub_index),
             }
