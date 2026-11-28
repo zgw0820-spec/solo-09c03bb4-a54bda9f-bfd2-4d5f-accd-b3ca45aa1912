@@ -1,0 +1,19 @@
+services:
+  wal-drill:
+    build: .
+    image: wal-failover-drill:latest
+    container_name: wal-failover-drill
+    ports:
+      - "8000:8000"
+    environment:
+      WAL_DATA_DIR: /data
+    volumes:
+      - wal_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  wal_data:
